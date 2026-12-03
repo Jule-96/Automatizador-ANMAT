@@ -11,7 +11,6 @@ from google import genai
 
 st.set_page_config(page_title="Descargador ANMAT", page_icon="💊", layout="centered")
 
-# Leer la API Key desde Streamlit Secrets (o variable de entorno)
 api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
 if not api_key:
     st.error("Falta configurar GEMINI_API_KEY en los Secrets de Streamlit.")
@@ -46,6 +45,21 @@ def elegir_mejor_opcion(desc_excel, marca_excel, opciones):
     except Exception as e:
         return 0, f"Error IA (se eligió el primero): {e}"
 
+async def abrir_navegador(p):
+    browser = await p.chromium.launch(
+        headless=True,
+        executable_path="/usr/bin/chromium",
+        args=[
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-setuid-sandbox",
+        ]
+    )
+    context = await browser.new_context(viewport={"width": 1366, "height": 900})
+    page = await context.new_page()
+    return browser, context, page
+
 async def procesar_excel(df, progress_bar, status_text):
     reporte = []
     zip_buffer = io.BytesIO()
@@ -53,20 +67,7 @@ async def procesar_excel(df, progress_bar, status_text):
 
     with tempfile.TemporaryDirectory() as tmpdir:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True,
-                executable_path="/usr/bin/chromium",
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--disable-setuid-sandbox",
-                    "--no-zygote",
-                    "--single-process",
-                ]
-            )
-            context = await browser.new_context(viewport={"width": 1366, "height": 900})
-            page = await context.new_page()
+            browser, context, page = await abrir_navegador(p)
 
             with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
                 for i_row, (_, row) in enumerate(df.iterrows()):
@@ -82,6 +83,14 @@ async def procesar_excel(df, progress_bar, status_text):
                     if not anmat or anmat.lower() == "nan":
                         reporte.append({"Item": item, "ANMAT": "", "Estado": "Omitido", "Archivo": "", "Detalle": "Celda vacía"})
                         continue
+
+                    # Reiniciar el navegador cada 20 renglones o si se cerró inesperadamente
+                    if (i_row > 0 and i_row % 20 == 0) or not browser.is_connected() or page.is_closed():
+                        try:
+                            await browser.close()
+                        except Exception:
+                            pass
+                        browser, context, page = await abrir_navegador(p)
 
                     try:
                         await page.goto(
@@ -161,8 +170,16 @@ async def procesar_excel(df, progress_bar, status_text):
 
                     except Exception as e:
                         reporte.append({"Item": item, "ANMAT": anmat, "Estado": "Error", "Archivo": "", "Detalle": str(e)})
+                        try:
+                            await browser.close()
+                        except Exception:
+                            pass
+                        browser, context, page = await abrir_navegador(p)
 
-            await browser.close()
+            try:
+                await browser.close()
+            except Exception:
+                pass
 
     zip_buffer.seek(0)
     excel_buffer = io.BytesIO()
