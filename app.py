@@ -1,0 +1,206 @@
+import asyncio
+import io
+import json
+import os
+import subprocess
+import tempfile
+import zipfile
+import pandas as pd
+import streamlit as st
+from playwright.async_api import async_playwright
+from google import genai
+
+st.set_page_config(page_title="Descargador ANMAT", page_icon="💊", layout="centered")
+
+@st.cache_resource
+def instalar_chromium():
+    subprocess.run(["playwright", "install", "chromium"], check=True)
+
+instalar_chromium()
+
+# Leer la API Key desde Streamlit Secrets (o variable de entorno)
+api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
+if not api_key:
+    st.error("Falta configurar GEMINI_API_KEY en los Secrets de Streamlit.")
+    st.stop()
+
+client = genai.Client(api_key=api_key)
+
+st.title("💊 Descargador de Fichas ANMAT")
+st.write("Subí el archivo Excel con las columnas **item**, **desc**, **MARCAS** y **ANMAT** para generar los PDFs automáticamente.")
+
+def elegir_mejor_opcion(desc_excel, marca_excel, opciones):
+    prompt = f"""
+    Sos un asistente farmacéutico experto en licitaciones hospitalarias de Argentina.
+    Tengo este producto en mi Excel:
+    - Descripción: {desc_excel}
+    - Marca/Laboratorio: {marca_excel}
+
+    El Vademécum de ANMAT devolvió estas opciones para ese N° de Certificado:
+    {json.dumps(opciones, ensure_ascii=False, indent=2)}
+
+    Devolvé ÚNICAMENTE un objeto JSON con este formato exacto (sin texto extra ni markdown):
+    {{"indice": <numero_de_indice_elegido_o_-1_si_ninguno_coincide>, "motivo": "<explicacion_breve>"}}
+    """
+    try:
+        response = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt,
+            config={"response_mime_type": "application/json"}
+        )
+        data = json.loads(response.text)
+        return data.get("indice", 0), data.get("motivo", "")
+    except Exception as e:
+        return 0, f"Error IA (se eligió el primero): {e}"
+
+async def procesar_excel(df, progress_bar, status_text):
+    reporte = []
+    zip_buffer = io.BytesIO()
+    total = len(df)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(viewport={"width": 1366, "height": 900})
+            page = await context.new_page()
+
+            with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+                for i_row, (_, row) in enumerate(df.iterrows()):
+                    item = str(row["item"]).strip().replace(".0", "")
+                    desc = str(row["desc"]).strip()
+                    marca = str(row.get("MARCAS", "")).strip()
+                    anmat = str(row["ANMAT"]).strip().replace(".0", "")
+                    nombre_pdf = f"R {item}.pdf"
+
+                    status_text.text(f"Procesando [{i_row + 1}/{total}] — Renglón {item} (ANMAT {anmat})...")
+                    progress_bar.progress((i_row + 1) / total)
+
+                    if not anmat or anmat.lower() == "nan":
+                        reporte.append({"Item": item, "ANMAT": "", "Estado": "Omitido", "Archivo": "", "Detalle": "Celda vacía"})
+                        continue
+
+                    try:
+                        await page.goto(
+                            "https://servicios.pami.org.ar/vademecum/views/consultaPublica/listado.zul",
+                            wait_until="networkidle",
+                            timeout=30000
+                        )
+
+                        input_cert = page.locator("xpath=//span[contains(text(), 'Certificado')]/ancestor::td[1]/following-sibling::td[1]//input").first
+                        await input_cert.click()
+                        await input_cert.fill(anmat)
+                        await input_cert.press("Tab")
+
+                        await page.get_by_role("button", name="Buscar").click()
+                        await page.wait_for_timeout(3500)
+
+                        grid_resultados = page.locator(".z-grid").filter(has_text="Envase Secundario").last
+                        filas = grid_resultados.locator("tbody tr.z-row")
+                        cantidad = await filas.count()
+
+                        if cantidad == 0:
+                            reporte.append({"Item": item, "ANMAT": anmat, "Estado": "No encontrado", "Archivo": "", "Detalle": ""})
+                            continue
+
+                        indice_elegido = 0
+                        motivo = "Único resultado"
+
+                        if cantidad > 1:
+                            opciones = []
+                            for i in range(cantidad):
+                                celdas = filas.nth(i).locator("> td")
+                                textos = [await celdas.nth(c).inner_text() for c in range(await celdas.count())]
+                                opciones.append({
+                                    "indice": i,
+                                    "laboratorio": textos[2].strip() if len(textos) > 2 else "",
+                                    "nombre_comercial": textos[3].strip() if len(textos) > 3 else "",
+                                    "forma_farmaceutica": textos[4].strip() if len(textos) > 4 else "",
+                                    "presentacion": textos[5].strip() if len(textos) > 5 else "",
+                                    "generico": textos[7].strip() if len(textos) > 7 else "",
+                                })
+                            indice_elegido, motivo = elegir_mejor_opcion(desc, marca, opciones)
+                            if indice_elegido < 0 or indice_elegido >= cantidad:
+                                indice_elegido = 0
+                                motivo = f"Sin coincidencia clara, se descargó el primero ({motivo})"
+
+                        fila_target = filas.nth(indice_elegido)
+                        boton_lupa = fila_target.locator("a[title='Ver Detalles']").first
+
+                        paginas_antes = len(context.pages)
+                        await boton_lupa.click()
+
+                        await page.wait_for_timeout(3000)
+                        if len(context.pages) > paginas_antes:
+                            ficha_page = context.pages[-1]
+                            await ficha_page.wait_for_load_state("networkidle")
+                            es_nueva_pestana = True
+                        else:
+                            ficha_page = page
+                            es_nueva_pestana = False
+
+                        await ficha_page.wait_for_selector("text=Volver a la consulta", timeout=15000)
+                        await ficha_page.wait_for_timeout(1500)
+
+                        ruta_pdf = os.path.join(tmpdir, nombre_pdf)
+                        await ficha_page.pdf(
+                            path=ruta_pdf,
+                            format="A4",
+                            print_background=True,
+                            margin={"top": "10mm", "bottom": "10mm", "left": "10mm", "right": "10mm"}
+                        )
+                        zf.write(ruta_pdf, arcname=nombre_pdf)
+
+                        if es_nueva_pestana:
+                            await ficha_page.close()
+
+                        reporte.append({"Item": item, "ANMAT": anmat, "Estado": "OK", "Archivo": nombre_pdf, "Detalle": motivo})
+
+                    except Exception as e:
+                        reporte.append({"Item": item, "ANMAT": anmat, "Estado": "Error", "Archivo": "", "Detalle": str(e)})
+
+            await browser.close()
+
+    zip_buffer.seek(0)
+    excel_buffer = io.BytesIO()
+    df_reporte = pd.DataFrame(reporte)
+    df_reporte.to_excel(excel_buffer, index=False)
+    excel_buffer.seek(0)
+
+    return zip_buffer.getvalue(), excel_buffer.getvalue(), df_reporte
+
+uploaded_file = st.file_uploader("Elegí tu archivo Excel (.xlsx)", type=["xlsx"])
+
+if uploaded_file is not None:
+    df = pd.read_excel(uploaded_file)
+    st.caption(f"Archivo cargado: {len(df)} renglones detectados.")
+
+    if st.button("🚀 Buscar en ANMAT y generar PDFs", type="primary"):
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+
+        zip_bytes, excel_bytes, df_reporte = asyncio.run(procesar_excel(df, progress_bar, status_text))
+
+        st.session_state["zip_bytes"] = zip_bytes
+        st.session_state["excel_bytes"] = excel_bytes
+        st.session_state["df_reporte"] = df_reporte
+        status_text.success("¡Proceso terminado!")
+
+if "zip_bytes" in st.session_state:
+    col1, col2 = st.columns(2)
+    with col1:
+        st.download_button(
+            label="📦 Descargar PDFs (ZIP)",
+            data=st.session_state["zip_bytes"],
+            file_name="pdfs_anmat.zip",
+            mime="application/zip",
+            use_container_width=True
+        )
+    with col2:
+        st.download_button(
+            label="📊 Descargar Reporte (Excel)",
+            data=st.session_state["excel_bytes"],
+            file_name="reporte_descargas.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True
+        )
+    st.dataframe(st.session_state["df_reporte"], use_container_width=True)
