@@ -60,7 +60,15 @@ async def procesar_excel(df, progress_bar, status_text):
 
     with tempfile.TemporaryDirectory() as tmpdir:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
+            browser = await p.chromium.launch(
+    headless=True,
+    args=[
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-setuid-sandbox",
+    ]
+)
             context = await browser.new_context(viewport={"width": 1366, "height": 900})
             page = await context.new_page()
 
