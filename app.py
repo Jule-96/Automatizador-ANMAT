@@ -2,7 +2,6 @@ import asyncio
 import io
 import json
 import os
-import subprocess
 import tempfile
 import zipfile
 import pandas as pd
@@ -11,12 +10,6 @@ from playwright.async_api import async_playwright
 from google import genai
 
 st.set_page_config(page_title="Descargador ANMAT", page_icon="💊", layout="centered")
-
-@st.cache_resource
-def instalar_chromium():
-    subprocess.run(["playwright", "install", "chromium"], check=True)
-
-instalar_chromium()
 
 # Leer la API Key desde Streamlit Secrets (o variable de entorno)
 api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
@@ -61,14 +54,17 @@ async def procesar_excel(df, progress_bar, status_text):
     with tempfile.TemporaryDirectory() as tmpdir:
         async with async_playwright() as p:
             browser = await p.chromium.launch(
-    headless=True,
-    args=[
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-gpu",
-        "--disable-setuid-sandbox",
-    ]
-)
+                headless=True,
+                executable_path="/usr/bin/chromium",
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-setuid-sandbox",
+                    "--no-zygote",
+                    "--single-process",
+                ]
+            )
             context = await browser.new_context(viewport={"width": 1366, "height": 900})
             page = await context.new_page()
 
