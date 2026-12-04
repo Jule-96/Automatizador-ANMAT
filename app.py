@@ -2,7 +2,9 @@ import asyncio
 import io
 import json
 import os
+import re
 import tempfile
+import time
 import zipfile
 import pandas as pd
 import streamlit as st
@@ -21,6 +23,45 @@ client = genai.Client(api_key=api_key)
 st.title("💊 Descargador de Fichas ANMAT")
 st.write("Subí el archivo Excel con las columnas **item**, **desc**, **MARCAS** y **ANMAT** para generar los PDFs automáticamente.")
 
+def desempate_local(desc_excel, marca_excel, opciones):
+    """Respaldo en Python si Gemini sigue saturado tras los reintentos."""
+    texto_excel = f"{desc_excel} {marca_excel}".upper()
+    reemplazos = {
+        "F/A": "FRASCO AMPOLLA",
+        "AMP": "AMPOLLA",
+        "COMP": "COMPRIMIDO",
+        "SUSP": "SUSPENSION",
+        "SOL": "SOLUCION",
+        "INY": "INYECTABLE",
+        "GR": "G",
+    }
+    for k, v in reemplazos.items():
+        texto_excel = re.sub(rf"\b{k}\b", v, texto_excel)
+
+    tokens_excel = set(re.findall(r"[A-Z0-9]+", texto_excel))
+    numeros_excel = set(re.findall(r"\d+", texto_excel))
+
+    mejor_idx = 0
+    mejor_puntaje = -1
+    for op in opciones:
+        texto_op = " ".join([
+            op.get("laboratorio", ""),
+            op.get("nombre_comercial", ""),
+            op.get("forma_farmaceutica", ""),
+            op.get("presentacion", ""),
+            op.get("generico", ""),
+        ]).upper()
+        tokens_op = set(re.findall(r"[A-Z0-9]+", texto_op))
+        numeros_op = set(re.findall(r"\d+", texto_op))
+
+        # Los números (dosis/cantidad) pesan más que las palabras sueltas
+        puntaje = len(tokens_excel & tokens_op) + (3 * len(numeros_excel & numeros_op))
+        if puntaje > mejor_puntaje:
+            mejor_puntaje = puntaje
+            mejor_idx = op["indice"]
+
+    return mejor_idx
+
 def elegir_mejor_opcion(desc_excel, marca_excel, opciones):
     prompt = f"""
     Sos un asistente farmacéutico experto en licitaciones hospitalarias de Argentina.
@@ -34,16 +75,28 @@ def elegir_mejor_opcion(desc_excel, marca_excel, opciones):
     Devolvé ÚNICAMENTE un objeto JSON con este formato exacto (sin texto extra ni markdown):
     {{"indice": <numero_de_indice_elegido_o_-1_si_ninguno_coincide>, "motivo": "<explicacion_breve>"}}
     """
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-            config={"response_mime_type": "application/json"}
-        )
-        data = json.loads(response.text)
-        return data.get("indice", 0), data.get("motivo", "")
-    except Exception as e:
-        return 0, f"Error IA (se eligió el primero): {e}"
+    esperas = [3, 6, 12, 20]
+    ultimo_error = ""
+
+    for intento in range(len(esperas) + 1):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+                config={"response_mime_type": "application/json"}
+            )
+            data = json.loads(response.text)
+            return data.get("indice", 0), data.get("motivo", ""), False
+        except Exception as e:
+            ultimo_error = str(e)
+            if intento < len(esperas) and any(cod in ultimo_error for cod in ["503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"]):
+                time.sleep(esperas[intento])
+                continue
+            break
+
+    # Si agotó reintentos, usa el respaldo local y marca para revisar
+    idx_local = desempate_local(desc_excel, marca_excel, opciones)
+    return idx_local, f"IA saturada (respaldo local eligió #{idx_local}): {ultimo_error[:120]}", True
 
 async def abrir_navegador(p):
     browser = await p.chromium.launch(
@@ -84,7 +137,6 @@ async def procesar_excel(df, progress_bar, status_text):
                         reporte.append({"Item": item, "ANMAT": "", "Estado": "Omitido", "Archivo": "", "Detalle": "Celda vacía"})
                         continue
 
-                    # Reiniciar el navegador cada 20 renglones o si se cerró inesperadamente
                     if (i_row > 0 and i_row % 20 == 0) or not browser.is_connected() or page.is_closed():
                         try:
                             await browser.close()
@@ -117,6 +169,7 @@ async def procesar_excel(df, progress_bar, status_text):
 
                         indice_elegido = 0
                         motivo = "Único resultado"
+                        estado_final = "OK"
 
                         if cantidad > 1:
                             opciones = []
@@ -131,9 +184,12 @@ async def procesar_excel(df, progress_bar, status_text):
                                     "presentacion": textos[5].strip() if len(textos) > 5 else "",
                                     "generico": textos[7].strip() if len(textos) > 7 else "",
                                 })
-                            indice_elegido, motivo = elegir_mejor_opcion(desc, marca, opciones)
+                            indice_elegido, motivo, revisar = elegir_mejor_opcion(desc, marca, opciones)
+                            if revisar:
+                                estado_final = "Revisar"
                             if indice_elegido < 0 or indice_elegido >= cantidad:
                                 indice_elegido = 0
+                                estado_final = "Revisar"
                                 motivo = f"Sin coincidencia clara, se descargó el primero ({motivo})"
 
                         fila_target = filas.nth(indice_elegido)
@@ -166,7 +222,7 @@ async def procesar_excel(df, progress_bar, status_text):
                         if es_nueva_pestana:
                             await ficha_page.close()
 
-                        reporte.append({"Item": item, "ANMAT": anmat, "Estado": "OK", "Archivo": nombre_pdf, "Detalle": motivo})
+                        reporte.append({"Item": item, "ANMAT": anmat, "Estado": estado_final, "Archivo": nombre_pdf, "Detalle": motivo})
 
                     except Exception as e:
                         reporte.append({"Item": item, "ANMAT": anmat, "Estado": "Error", "Archivo": "", "Detalle": str(e)})
