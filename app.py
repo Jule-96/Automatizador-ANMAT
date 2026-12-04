@@ -54,7 +54,6 @@ def desempate_local(desc_excel, marca_excel, opciones):
         tokens_op = set(re.findall(r"[A-Z0-9]+", texto_op))
         numeros_op = set(re.findall(r"\d+", texto_op))
 
-        # Los números (dosis/cantidad) pesan más que las palabras sueltas
         puntaje = len(tokens_excel & tokens_op) + (3 * len(numeros_excel & numeros_op))
         if puntaje > mejor_puntaje:
             mejor_puntaje = puntaje
@@ -94,7 +93,6 @@ def elegir_mejor_opcion(desc_excel, marca_excel, opciones):
                 continue
             break
 
-    # Si agotó reintentos, usa el respaldo local y marca para revisar
     idx_local = desempate_local(desc_excel, marca_excel, opciones)
     return idx_local, f"IA saturada (respaldo local eligió #{idx_local}): {ultimo_error[:120]}", True
 
@@ -144,93 +142,105 @@ async def procesar_excel(df, progress_bar, status_text):
                             pass
                         browser, context, page = await abrir_navegador(p)
 
-                    try:
-                        await page.goto(
-                            "https://servicios.pami.org.ar/vademecum/views/consultaPublica/listado.zul",
-                            wait_until="networkidle",
-                            timeout=30000
-                        )
+                    exito = False
+                    ultimo_error = ""
 
-                        input_cert = page.locator("xpath=//span[contains(text(), 'Certificado')]/ancestor::td[1]/following-sibling::td[1]//input").first
-                        await input_cert.click()
-                        await input_cert.fill(anmat)
-                        await input_cert.press("Tab")
-
-                        await page.get_by_role("button", name="Buscar").click()
-                        await page.wait_for_timeout(3500)
-
-                        grid_resultados = page.locator(".z-grid").filter(has_text="Envase Secundario").last
-                        filas = grid_resultados.locator("tbody tr.z-row")
-                        cantidad = await filas.count()
-
-                        if cantidad == 0:
-                            reporte.append({"Item": item, "ANMAT": anmat, "Estado": "No encontrado", "Archivo": "", "Detalle": ""})
-                            continue
-
-                        indice_elegido = 0
-                        motivo = "Único resultado"
-                        estado_final = "OK"
-
-                        if cantidad > 1:
-                            opciones = []
-                            for i in range(cantidad):
-                                celdas = filas.nth(i).locator("> td")
-                                textos = [await celdas.nth(c).inner_text() for c in range(await celdas.count())]
-                                opciones.append({
-                                    "indice": i,
-                                    "laboratorio": textos[2].strip() if len(textos) > 2 else "",
-                                    "nombre_comercial": textos[3].strip() if len(textos) > 3 else "",
-                                    "forma_farmaceutica": textos[4].strip() if len(textos) > 4 else "",
-                                    "presentacion": textos[5].strip() if len(textos) > 5 else "",
-                                    "generico": textos[7].strip() if len(textos) > 7 else "",
-                                })
-                            indice_elegido, motivo, revisar = elegir_mejor_opcion(desc, marca, opciones)
-                            if revisar:
-                                estado_final = "Revisar"
-                            if indice_elegido < 0 or indice_elegido >= cantidad:
-                                indice_elegido = 0
-                                estado_final = "Revisar"
-                                motivo = f"Sin coincidencia clara, se descargó el primero ({motivo})"
-
-                        fila_target = filas.nth(indice_elegido)
-                        boton_lupa = fila_target.locator("a[title='Ver Detalles']").first
-
-                        paginas_antes = len(context.pages)
-                        await boton_lupa.click()
-
-                        await page.wait_for_timeout(3000)
-                        if len(context.pages) > paginas_antes:
-                            ficha_page = context.pages[-1]
-                            await ficha_page.wait_for_load_state("networkidle")
-                            es_nueva_pestana = True
-                        else:
-                            ficha_page = page
-                            es_nueva_pestana = False
-
-                        await ficha_page.wait_for_selector("text=Volver a la consulta", timeout=15000)
-                        await ficha_page.wait_for_timeout(1500)
-
-                        ruta_pdf = os.path.join(tmpdir, nombre_pdf)
-                        await ficha_page.pdf(
-                            path=ruta_pdf,
-                            format="A4",
-                            print_background=True,
-                            margin={"top": "10mm", "bottom": "10mm", "left": "10mm", "right": "10mm"}
-                        )
-                        zf.write(ruta_pdf, arcname=nombre_pdf)
-
-                        if es_nueva_pestana:
-                            await ficha_page.close()
-
-                        reporte.append({"Item": item, "ANMAT": anmat, "Estado": estado_final, "Archivo": nombre_pdf, "Detalle": motivo})
-
-                    except Exception as e:
-                        reporte.append({"Item": item, "ANMAT": anmat, "Estado": "Error", "Archivo": "", "Detalle": str(e)})
+                    # Hasta 2 intentos por renglón por si ANMAT demora o no toma el clic
+                    for intento_web in range(2):
                         try:
-                            await browser.close()
-                        except Exception:
-                            pass
-                        browser, context, page = await abrir_navegador(p)
+                            await page.goto(
+                                "https://servicios.pami.org.ar/vademecum/views/consultaPublica/listado.zul",
+                                wait_until="networkidle",
+                                timeout=30000
+                            )
+
+                            input_cert = page.locator("xpath=//span[contains(text(), 'Certificado')]/ancestor::td[1]/following-sibling::td[1]//input").first
+                            await input_cert.click()
+                            await input_cert.fill(anmat)
+                            await input_cert.press("Tab")
+
+                            await page.get_by_role("button", name="Buscar").click()
+                            await page.wait_for_timeout(3500)
+
+                            grid_resultados = page.locator(".z-grid").filter(has_text="Envase Secundario").last
+                            filas = grid_resultados.locator("tbody tr.z-row")
+                            cantidad = await filas.count()
+
+                            if cantidad == 0:
+                                reporte.append({"Item": item, "ANMAT": anmat, "Estado": "No encontrado", "Archivo": "", "Detalle": ""})
+                                exito = True
+                                break
+
+                            indice_elegido = 0
+                            motivo = "Único resultado"
+                            estado_final = "OK"
+
+                            if cantidad > 1:
+                                opciones = []
+                                for i in range(cantidad):
+                                    celdas = filas.nth(i).locator("> td")
+                                    textos = [await celdas.nth(c).inner_text() for c in range(await celdas.count())]
+                                    opciones.append({
+                                        "indice": i,
+                                        "laboratorio": textos[2].strip() if len(textos) > 2 else "",
+                                        "nombre_comercial": textos[3].strip() if len(textos) > 3 else "",
+                                        "forma_farmaceutica": textos[4].strip() if len(textos) > 4 else "",
+                                        "presentacion": textos[5].strip() if len(textos) > 5 else "",
+                                        "generico": textos[7].strip() if len(textos) > 7 else "",
+                                    })
+                                indice_elegido, motivo, revisar = elegir_mejor_opcion(desc, marca, opciones)
+                                if revisar:
+                                    estado_final = "Revisar"
+                                if indice_elegido < 0 or indice_elegido >= cantidad:
+                                    indice_elegido = 0
+                                    estado_final = "Revisar"
+                                    motivo = f"Sin coincidencia clara, se descargó el primero ({motivo})"
+
+                            fila_target = filas.nth(indice_elegido)
+                            boton_lupa = fila_target.locator("a[title='Ver Detalles']").first
+                            await boton_lupa.scroll_into_view_if_needed()
+
+                            paginas_antes = len(context.pages)
+                            await boton_lupa.click()
+
+                            await page.wait_for_timeout(3000)
+                            if len(context.pages) > paginas_antes:
+                                ficha_page = context.pages[-1]
+                                await ficha_page.wait_for_load_state("networkidle")
+                                es_nueva_pestana = True
+                            else:
+                                ficha_page = page
+                                es_nueva_pestana = False
+
+                            await ficha_page.wait_for_selector("text=Volver a la consulta", timeout=25000)
+                            await ficha_page.wait_for_timeout(1500)
+
+                            ruta_pdf = os.path.join(tmpdir, nombre_pdf)
+                            await ficha_page.pdf(
+                                path=ruta_pdf,
+                                format="A4",
+                                print_background=True,
+                                margin={"top": "10mm", "bottom": "10mm", "left": "10mm", "right": "10mm"}
+                            )
+                            zf.write(ruta_pdf, arcname=nombre_pdf)
+
+                            if es_nueva_pestana:
+                                await ficha_page.close()
+
+                            reporte.append({"Item": item, "ANMAT": anmat, "Estado": estado_final, "Archivo": nombre_pdf, "Detalle": motivo})
+                            exito = True
+                            break
+
+                        except Exception as e:
+                            ultimo_error = str(e)
+                            try:
+                                await browser.close()
+                            except Exception:
+                                pass
+                            browser, context, page = await abrir_navegador(p)
+
+                    if not exito:
+                        reporte.append({"Item": item, "ANMAT": anmat, "Estado": "Error", "Archivo": "", "Detalle": ultimo_error})
 
             try:
                 await browser.close()
