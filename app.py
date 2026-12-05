@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import io
 import json
 import os
@@ -111,17 +112,18 @@ async def abrir_navegador(p):
     page = await context.new_page()
     return browser, context, page
 
-async def procesar_excel(df, progress_bar, status_text):
+async def procesar_excel(df_lote, progress_bar, status_text):
     reporte = []
-    zip_buffer = io.BytesIO()
-    total = len(df)
+    total = len(df_lote)
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        ruta_zip = os.path.join(tmpdir, "pdfs_anmat.zip")
+
         async with async_playwright() as p:
             browser, context, page = await abrir_navegador(p)
 
-            with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-                for i_row, (_, row) in enumerate(df.iterrows()):
+            with zipfile.ZipFile(ruta_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                for i_row, (_, row) in enumerate(df_lote.iterrows()):
                     item = str(row["item"]).strip().replace(".0", "")
                     desc = str(row["desc"]).strip()
                     marca = str(row.get("MARCAS", "")).strip()
@@ -135,24 +137,26 @@ async def procesar_excel(df, progress_bar, status_text):
                         reporte.append({"Item": item, "ANMAT": "", "Estado": "Omitido", "Archivo": "", "Detalle": "Celda vacía"})
                         continue
 
-                    if (i_row > 0 and i_row % 20 == 0) or not browser.is_connected() or page.is_closed():
+                    # Reiniciar Chrome cada 15 renglones para liberar RAM
+                    if (i_row > 0 and i_row % 15 == 0) or not browser.is_connected() or page.is_closed():
                         try:
                             await browser.close()
                         except Exception:
                             pass
+                        gc.collect()
                         browser, context, page = await abrir_navegador(p)
 
                     exito = False
                     ultimo_error = ""
 
-                    # Hasta 2 intentos por renglón por si ANMAT demora o no toma el clic
                     for intento_web in range(2):
                         try:
                             await page.goto(
                                 "https://servicios.pami.org.ar/vademecum/views/consultaPublica/listado.zul",
-                                wait_until="networkidle",
-                                timeout=30000
+                                wait_until="domcontentloaded",
+                                timeout=45000
                             )
+                            await page.wait_for_selector("text=Certificado", timeout=30000)
 
                             input_cert = page.locator("xpath=//span[contains(text(), 'Certificado')]/ancestor::td[1]/following-sibling::td[1]//input").first
                             await input_cert.click()
@@ -206,7 +210,7 @@ async def procesar_excel(df, progress_bar, status_text):
                             await page.wait_for_timeout(3000)
                             if len(context.pages) > paginas_antes:
                                 ficha_page = context.pages[-1]
-                                await ficha_page.wait_for_load_state("networkidle")
+                                await ficha_page.wait_for_load_state("domcontentloaded")
                                 es_nueva_pestana = True
                             else:
                                 ficha_page = page
@@ -223,6 +227,7 @@ async def procesar_excel(df, progress_bar, status_text):
                                 margin={"top": "10mm", "bottom": "10mm", "left": "10mm", "right": "10mm"}
                             )
                             zf.write(ruta_pdf, arcname=nombre_pdf)
+                            os.remove(ruta_pdf) # Borra el PDF suelto para no llenar memoria/disco
 
                             if es_nueva_pestana:
                                 await ficha_page.close()
@@ -237,6 +242,7 @@ async def procesar_excel(df, progress_bar, status_text):
                                 await browser.close()
                             except Exception:
                                 pass
+                            gc.collect()
                             browser, context, page = await abrir_navegador(p)
 
                     if not exito:
@@ -247,46 +253,62 @@ async def procesar_excel(df, progress_bar, status_text):
             except Exception:
                 pass
 
-    zip_buffer.seek(0)
+        with open(ruta_zip, "rb") as f:
+            zip_bytes = f.read()
+
     excel_buffer = io.BytesIO()
     df_reporte = pd.DataFrame(reporte)
     df_reporte.to_excel(excel_buffer, index=False)
     excel_buffer.seek(0)
 
-    return zip_buffer.getvalue(), excel_buffer.getvalue(), df_reporte
+    return zip_bytes, excel_buffer.getvalue(), df_reporte
 
 uploaded_file = st.file_uploader("Elegí tu archivo Excel (.xlsx)", type=["xlsx"])
 
 if uploaded_file is not None:
     df = pd.read_excel(uploaded_file)
-    st.caption(f"Archivo cargado: {len(df)} renglones detectados.")
+    total_filas = len(df)
+    st.caption(f"Archivo cargado: **{total_filas} renglones** detectados.")
 
-    if st.button("🚀 Buscar en ANMAT y generar PDFs", type="primary"):
+    if total_filas > 50:
+        st.info("💡 Para evitar cortes por límite de memoria, procesá de a **50 renglones** por tanda.")
+
+    col_ini, col_fin = st.columns(2)
+    with col_ini:
+        desde = st.number_input("Desde fila:", min_value=1, max_value=total_filas, value=1, step=1)
+    with col_fin:
+        hasta_default = min(50, total_filas)
+        hasta = st.number_input("Hasta fila:", min_value=desde, max_value=total_filas, value=max(desde, hasta_default), step=1)
+
+    if st.button(f"🚀 Procesar filas {desde} a {hasta}", type="primary"):
+        df_lote = df.iloc[desde - 1 : hasta]
         progress_bar = st.progress(0)
         status_text = st.empty()
 
-        zip_bytes, excel_bytes, df_reporte = asyncio.run(procesar_excel(df, progress_bar, status_text))
+        zip_bytes, excel_bytes, df_reporte = asyncio.run(procesar_excel(df_lote, progress_bar, status_text))
 
         st.session_state["zip_bytes"] = zip_bytes
         st.session_state["excel_bytes"] = excel_bytes
         st.session_state["df_reporte"] = df_reporte
-        status_text.success("¡Proceso terminado!")
+        st.session_state["rango_label"] = f"{desde}_a_{hasta}"
+        status_text.success(f"¡Tanda {desde} a {hasta} terminada!")
 
 if "zip_bytes" in st.session_state:
+    rango = st.session_state.get("rango_label", "lote")
     col1, col2 = st.columns(2)
     with col1:
         st.download_button(
-            label="📦 Descargar PDFs (ZIP)",
+            label=f"📦 Descargar PDFs ({rango}).zip",
             data=st.session_state["zip_bytes"],
-            file_name="pdfs_anmat.zip",
+            file_name=f"pdfs_anmat_{rango}.zip",
             mime="application/zip",
             use_container_width=True
         )
     with col2:
         st.download_button(
-            label="📊 Descargar Reporte (Excel)",
+            label=f"📊 Descargar Reporte ({rango}).xlsx",
             data=st.session_state["excel_bytes"],
-            file_name="reporte_descargas.xlsx",
+            file_name=f"reporte_descargas_{rango}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
